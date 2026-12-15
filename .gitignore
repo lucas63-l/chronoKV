@@ -1,0 +1,7 @@
+build/
+vcpkg_installed/
+CMakeUserPresets.json
+*.db
+.cache/
+.codegraph/
+kernel.errors.txt
