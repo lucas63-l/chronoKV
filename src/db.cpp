@@ -39,16 +39,26 @@ bool is_valid_embedding(std::span<const float> embedding) noexcept {
 ChronoDB::ChronoDB(PrivateTag,
                    std::unique_ptr<rocksdb::DB> db,
                    std::vector<std::unique_ptr<rocksdb::ColumnFamilyHandle>> cf_handles,
+                   rocksdb::ColumnFamilyHandle* cf_episodic,
                    rocksdb::ColumnFamilyHandle* cf_semantic,
                    rocksdb::ColumnFamilyHandle* cf_bm25,
                    rocksdb::ColumnFamilyHandle* cf_vector_segments,
-                   std::unique_ptr<VectorIndexManager> vector_index)
+                   std::shared_ptr<CompactionStats> compaction_stats,
+                   std::shared_ptr<PriorityLaneGate> priority_gate,
+                   std::unique_ptr<SimHashDeduplicator> simhash,
+                   std::unique_ptr<VectorIndexManager> vector_index,
+                   std::unique_ptr<BackgroundConsolidator> consolidator)
     : db_(std::move(db)),
       cf_handles_(std::move(cf_handles)),
+      cf_episodic_(cf_episodic),
       cf_semantic_(cf_semantic),
       cf_bm25_(cf_bm25),
       cf_vector_segments_(cf_vector_segments),
-      vector_index_(std::move(vector_index)) {}
+      compaction_stats_(std::move(compaction_stats)),
+      priority_gate_(std::move(priority_gate)),
+      simhash_(std::move(simhash)),
+      vector_index_(std::move(vector_index)),
+      consolidator_(std::move(consolidator)) {}
 
 rocksdb::Status ChronoDB::open(const std::string& path,
                                const Options& options,
@@ -80,6 +90,11 @@ rocksdb::Status ChronoDB::open(const std::string& path,
         options.block_cache_bytes / 16ULL, 256ULL * 1024ULL, 2ULL * 1024ULL * 1024ULL);
     base_cf_opts.max_write_buffer_number = 2;
 
+    auto compaction_stats = std::make_shared<CompactionStats>();
+    rocksdb::ColumnFamilyOptions episodic_cf_opts = base_cf_opts;
+    episodic_cf_opts.compaction_filter_factory =
+        std::make_shared<EbbinghausCompactionFilterFactory>(options.ebbinghaus, compaction_stats);
+
     rocksdb::ColumnFamilyOptions semantic_cf_opts = base_cf_opts;
     semantic_cf_opts.merge_operator = std::make_shared<TemporalMergeOperator>();
 
@@ -105,7 +120,9 @@ rocksdb::Status ChronoDB::open(const std::string& path,
     std::vector<rocksdb::ColumnFamilyDescriptor> descriptors;
     descriptors.reserve(cf_names.size());
     for (std::string_view name : cf_names) {
-        if (name == kCfSemanticFacts) {
+        if (name == kCfEpisodicLog) {
+            descriptors.emplace_back(std::string(name), episodic_cf_opts);
+        } else if (name == kCfSemanticFacts) {
             descriptors.emplace_back(std::string(name), semantic_cf_opts);
         } else if (name == kCfBm25Postings) {
             descriptors.emplace_back(std::string(name), bm25_cf_opts);
@@ -143,12 +160,28 @@ rocksdb::Status ChronoDB::open(const std::string& path,
         return nullptr;
     };
 
+    rocksdb::ColumnFamilyHandle* episodic_handle = find_cf(kCfEpisodicLog);
     rocksdb::ColumnFamilyHandle* semantic_handle = find_cf(kCfSemanticFacts);
     rocksdb::ColumnFamilyHandle* bm25_handle = find_cf(kCfBm25Postings);
     rocksdb::ColumnFamilyHandle* vector_seg_handle = find_cf(kCfVectorSegments);
-    if (!semantic_handle || !bm25_handle || !vector_seg_handle) {
+    if (!episodic_handle || !semantic_handle || !bm25_handle || !vector_seg_handle) {
         handle_guards.clear();
         return rocksdb::Status::Corruption("Missing required column family handle");
+    }
+
+    std::shared_ptr<Summarizer> summarizer = options.custom_summarizer;
+    if (!summarizer && !options.consolidator.llama.model_path.empty()) {
+        std::unique_ptr<Summarizer> llama_summarizer;
+        const rocksdb::Status llama_status =
+            LlamaCppSummarizer::create(options.consolidator.llama, llama_summarizer);
+        if (!llama_status.ok()) {
+            handle_guards.clear();
+            return llama_status;
+        }
+        summarizer = std::shared_ptr<Summarizer>(std::move(llama_summarizer));
+    }
+    if (!summarizer) {
+        summarizer = std::make_shared<ExtractiveSummarizer>();
     }
 
     const VectorIndexConfig vec_cfg{
@@ -166,13 +199,28 @@ rocksdb::Status ChronoDB::open(const std::string& path,
         return vec_status;
     }
 
+    auto priority_gate = std::make_shared<PriorityLaneGate>();
+    auto simhash = std::make_unique<SimHashDeduplicator>(options.simhash);
+    auto consolidator = std::make_unique<BackgroundConsolidator>(db_guard.get(),
+                                                                 episodic_handle,
+                                                                 semantic_handle,
+                                                                 bm25_handle,
+                                                                 priority_gate,
+                                                                 std::move(summarizer),
+                                                                 options.consolidator);
+
     out = std::make_unique<ChronoDB>(PrivateTag{},
                                      std::move(db_guard),
                                      std::move(handle_guards),
+                                     episodic_handle,
                                      semantic_handle,
                                      bm25_handle,
                                      vector_seg_handle,
-                                     std::move(vector_index));
+                                     std::move(compaction_stats),
+                                     std::move(priority_gate),
+                                     std::move(simhash),
+                                     std::move(vector_index),
+                                     std::move(consolidator));
     return rocksdb::Status::OK();
 }
 
@@ -250,6 +298,7 @@ rocksdb::Status ChronoDB::as_of(std::uint64_t scope_id,
                                 std::uint64_t entity_id,
                                 std::uint64_t ts,
                                 std::optional<FactResult>& out) const {
+    const auto read_guard = priority_gate_->enter_interactive_read();
     out.reset();
 
     std::unique_ptr<rocksdb::Iterator> it;
@@ -297,6 +346,7 @@ rocksdb::Status ChronoDB::get_latest(std::uint64_t scope_id,
 }
 
 rocksdb::Status ChronoDB::search(const SearchQuery& query, std::vector<SearchHit>& out) const {
+    const auto read_guard = priority_gate_->enter_interactive_read();
     out.clear();
     if (query.top_k == 0 || query.rrf_k <= 0.0f || !std::isfinite(query.rrf_k) ||
         query.decay_tau < 0.0 || !std::isfinite(query.decay_tau)) {
@@ -385,6 +435,109 @@ rocksdb::Status ChronoDB::search(const SearchQuery& query, std::vector<SearchHit
 
     out = fuse_time_decayed_rrf(bm25_ranked, vec_ranked, query);
     return rocksdb::Status::OK();
+}
+
+rocksdb::Status ChronoDB::put_episode(std::uint64_t scope_id,
+                                      std::uint64_t entity_id,
+                                      std::uint64_t timestamp,
+                                      std::string_view payload,
+                                      float salience,
+                                      std::uint64_t valid_to,
+                                      std::uint32_t flags,
+                                      bool* deduplicated) {
+    if (simhash_->check_and_insert(scope_id, entity_id, payload)) {
+        if (deduplicated != nullptr) {
+            *deduplicated = true;
+        }
+        return rocksdb::Status::OK();
+    }
+
+    const std::string key = encode_key(Key{scope_id, entity_id, timestamp});
+    const std::uint32_t clean_flags = flags & ~kFlagDeltaMask;
+    const ValueHeader hdr{
+        .valid_from = timestamp,
+        .valid_to = valid_to,
+        .salience = salience,
+        .flags = clean_flags,
+    };
+    const std::string val = encode_value(hdr, payload);
+
+    const rocksdb::Status s = db_->Put(rocksdb::WriteOptions{}, cf_episodic_, key, val);
+    if (!s.ok()) {
+        return s;
+    }
+    consolidator_->notify_entity(scope_id, entity_id);
+    if (deduplicated != nullptr) {
+        *deduplicated = false;
+    }
+    return rocksdb::Status::OK();
+}
+
+rocksdb::Status ChronoDB::scan_episodes(std::uint64_t scope_id,
+                                        std::uint64_t entity_id,
+                                        std::vector<FactResult>& out,
+                                        std::size_t limit) const {
+    const auto read_guard = priority_gate_->enter_interactive_read();
+    out.clear();
+
+    std::unique_ptr<rocksdb::Iterator> it(
+        db_->NewIterator(rocksdb::ReadOptions{}, cf_episodic_));
+    const std::string seek_key =
+        encode_key(Key{scope_id, entity_id, std::numeric_limits<std::uint64_t>::max()});
+    for (it->Seek(seek_key); it->Valid(); it->Next()) {
+        const rocksdb::Slice k_slice = it->key();
+        const std::string_view k_sv(k_slice.data(), k_slice.size());
+        if (!key_matches_entity(k_sv, scope_id, entity_id)) {
+            break;
+        }
+        const auto decoded_key = decode_key(k_sv);
+        const rocksdb::Slice v_slice = it->value();
+        const auto decoded_val =
+            decode_value(std::string_view(v_slice.data(), v_slice.size()));
+        if (!decoded_key || !decoded_val) {
+            return rocksdb::Status::Corruption("Corrupt key or value in episodic_log");
+        }
+        if (decoded_val->header.is_tombstone() || decoded_val->header.is_delta()) {
+            continue;
+        }
+        out.push_back(FactResult{
+            .scope_id = decoded_key->scope_id,
+            .entity_id = decoded_key->entity_id,
+            .timestamp = decoded_key->timestamp,
+            .header = decoded_val->header,
+            .payload = std::move(decoded_val->payload),
+        });
+        if (limit > 0 && out.size() >= limit) {
+            break;
+        }
+    }
+    return it->status();
+}
+
+rocksdb::Status ChronoDB::flush_episodic_log() {
+    return db_->Flush(rocksdb::FlushOptions{}, cf_episodic_);
+}
+
+rocksdb::Status ChronoDB::compact_episodic_log() {
+    rocksdb::CompactRangeOptions cro;
+    cro.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+    return db_->CompactRange(cro, cf_episodic_, nullptr, nullptr);
+}
+
+rocksdb::Status ChronoDB::consolidate_now(std::size_t* batches_run) {
+    return consolidator_->consolidate_now(batches_run);
+}
+
+CompactionStatsSnapshot ChronoDB::compaction_stats() const noexcept {
+    return compaction_stats_->snapshot();
+}
+
+SimHashStatsSnapshot ChronoDB::simhash_stats() const {
+    return simhash_->stats();
+}
+
+ConsolidatorStatsSnapshot ChronoDB::consolidator_stats() const {
+    return consolidator_->stats();
 }
 
 rocksdb::Status ChronoDB::flush_semantic_facts() {

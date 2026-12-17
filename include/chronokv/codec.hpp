@@ -17,6 +17,7 @@ inline constexpr std::uint32_t kFlagNone = 0u;
 inline constexpr std::uint32_t kFlagTombstone = 1u << 0;
 inline constexpr std::uint32_t kFlagDeltaClose = 1u << 1;
 inline constexpr std::uint32_t kFlagDeltaSalience = 1u << 2;
+inline constexpr std::uint32_t kFlagConsolidated = 1u << 3;
 inline constexpr std::uint32_t kFlagDeltaMask = kFlagDeltaClose | kFlagDeltaSalience;
 
 struct Key {

@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(CHRONOKV_ENABLE_SANITIZERS "Enable ASan and UBSan on GCC/Clang" ON)
+option(CHRONOKV_ENABLE_LLAMA_CPP "Enable llama.cpp GGUF summarization backend when available" ON)
 
 add_library(chronokv_build_opts INTERFACE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -65,12 +66,28 @@ if(NOT HNSWLIB_INCLUDE_DIR)
     set(HNSWLIB_INCLUDE_DIR "${hnswlib_SOURCE_DIR}")
 endif()
 
+set(CHRONOKV_HAS_LLAMA_CPP 0)
+if(CHRONOKV_ENABLE_LLAMA_CPP)
+    find_path(LLAMA_INCLUDE_DIR NAMES llama.h PATH_SUFFIXES llama)
+    find_library(LLAMA_LIBRARY NAMES llama PATH_SUFFIXES llama)
+    if(LLAMA_INCLUDE_DIR AND LLAMA_LIBRARY)
+        find_library(GGML_LIBRARY NAMES ggml PATH_SUFFIXES llama)
+        set(CHRONOKV_HAS_LLAMA_CPP 1)
+        message(STATUS "ChronoKV: llama.cpp enabled (${LLAMA_LIBRARY})")
+    else()
+        message(STATUS "ChronoKV: llama.cpp not found; building with extractive fallback summarizer")
+    endif()
+endif()
+
 add_library(chronokv STATIC
     src/codec.cpp
     src/merge_operator.cpp
     src/bm25.cpp
     src/vector_index.cpp
     src/hybrid_search.cpp
+    src/compaction_filter.cpp
+    src/simhash.cpp
+    src/consolidator.cpp
     src/db.cpp
 )
 target_include_directories(chronokv PUBLIC
@@ -79,10 +96,22 @@ target_include_directories(chronokv PUBLIC
 target_include_directories(chronokv SYSTEM PRIVATE
     ${HNSWLIB_INCLUDE_DIR}
 )
+target_compile_definitions(chronokv PRIVATE
+    CHRONOKV_HAS_LLAMA_CPP=${CHRONOKV_HAS_LLAMA_CPP}
+)
 target_link_libraries(chronokv
     PUBLIC ${CHRONOKV_ROCKSDB_TARGET}
     PRIVATE chronokv_build_opts
 )
+if(CHRONOKV_HAS_LLAMA_CPP)
+    target_include_directories(chronokv SYSTEM PRIVATE
+        ${LLAMA_INCLUDE_DIR}
+    )
+    target_link_libraries(chronokv PRIVATE ${LLAMA_LIBRARY})
+    if(GGML_LIBRARY)
+        target_link_libraries(chronokv PRIVATE ${GGML_LIBRARY})
+    endif()
+endif()
 
 add_executable(chronokv_cli
     cli/main.cpp
@@ -110,6 +139,9 @@ if(BUILD_TESTING)
         tests/bm25_test.cpp
         tests/vector_index_test.cpp
         tests/hybrid_search_test.cpp
+        tests/compaction_filter_test.cpp
+        tests/simhash_test.cpp
+        tests/consolidator_test.cpp
         tests/db_test.cpp
     )
     target_link_libraries(chronokv_tests

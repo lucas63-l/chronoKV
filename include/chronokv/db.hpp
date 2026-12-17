@@ -13,7 +13,10 @@
 #include <rocksdb/status.h>
 
 #include "chronokv/codec.hpp"
+#include "chronokv/compaction_filter.hpp"
+#include "chronokv/consolidator.hpp"
 #include "chronokv/hybrid_search.hpp"
+#include "chronokv/simhash.hpp"
 #include "chronokv/vector_index.hpp"
 
 namespace chronokv {
@@ -32,6 +35,10 @@ struct Options {
     std::size_t hnsw_ef_construction = 100;
     std::size_t hnsw_ef_search = 64;
     bool create_if_missing = true;
+    EbbinghausConfig ebbinghaus{};
+    SimHashConfig simhash{};
+    ConsolidatorConfig consolidator{};
+    std::shared_ptr<Summarizer> custom_summarizer{};
 };
 
 /// Embedded RocksDB storage engine with temporal versioning, BM25, and int8 mmap HNSW search.
@@ -42,10 +49,15 @@ public:
     ChronoDB(PrivateTag,
              std::unique_ptr<rocksdb::DB> db,
              std::vector<std::unique_ptr<rocksdb::ColumnFamilyHandle>> cf_handles,
+             rocksdb::ColumnFamilyHandle* cf_episodic,
              rocksdb::ColumnFamilyHandle* cf_semantic,
              rocksdb::ColumnFamilyHandle* cf_bm25,
              rocksdb::ColumnFamilyHandle* cf_vector_segments,
-             std::unique_ptr<VectorIndexManager> vector_index);
+             std::shared_ptr<CompactionStats> compaction_stats,
+             std::shared_ptr<PriorityLaneGate> priority_gate,
+             std::unique_ptr<SimHashDeduplicator> simhash,
+             std::unique_ptr<VectorIndexManager> vector_index,
+             std::unique_ptr<BackgroundConsolidator> consolidator);
 
     ~ChronoDB() = default;
     ChronoDB(const ChronoDB&) = delete;
@@ -100,6 +112,28 @@ public:
 
     rocksdb::Status search(const SearchQuery& query, std::vector<SearchHit>& out) const;
 
+    rocksdb::Status put_episode(std::uint64_t scope_id,
+                                std::uint64_t entity_id,
+                                std::uint64_t timestamp,
+                                std::string_view payload,
+                                float salience = 1.0f,
+                                std::uint64_t valid_to = kUnboundedValidTo,
+                                std::uint32_t flags = kFlagNone,
+                                bool* deduplicated = nullptr);
+
+    rocksdb::Status scan_episodes(std::uint64_t scope_id,
+                                  std::uint64_t entity_id,
+                                  std::vector<FactResult>& out,
+                                  std::size_t limit = 0) const;
+
+    rocksdb::Status flush_episodic_log();
+    rocksdb::Status compact_episodic_log();
+    rocksdb::Status consolidate_now(std::size_t* batches_run = nullptr);
+
+    [[nodiscard]] CompactionStatsSnapshot compaction_stats() const noexcept;
+    [[nodiscard]] SimHashStatsSnapshot simhash_stats() const;
+    [[nodiscard]] ConsolidatorStatsSnapshot consolidator_stats() const;
+
     rocksdb::Status flush_semantic_facts();
     rocksdb::Status compact_semantic_facts();
     rocksdb::Status flush_bm25_postings();
@@ -112,13 +146,18 @@ public:
     [[nodiscard]] bool has_column_family(std::string_view name) const noexcept;
 
 private:
-    // Keep db_ before cf_handles_ and vector_index_ last so vector_index_ flushes before handles close.
+    // Destruction order is reverse of declaration: stop consolidator_ first, flush vector_index_ before handles close.
     std::unique_ptr<rocksdb::DB> db_;
     std::vector<std::unique_ptr<rocksdb::ColumnFamilyHandle>> cf_handles_;
+    rocksdb::ColumnFamilyHandle* cf_episodic_{nullptr};
     rocksdb::ColumnFamilyHandle* cf_semantic_{nullptr};
     rocksdb::ColumnFamilyHandle* cf_bm25_{nullptr};
     rocksdb::ColumnFamilyHandle* cf_vector_segments_{nullptr};
+    std::shared_ptr<CompactionStats> compaction_stats_;
+    std::shared_ptr<PriorityLaneGate> priority_gate_;
+    std::unique_ptr<SimHashDeduplicator> simhash_;
     std::unique_ptr<VectorIndexManager> vector_index_;
+    std::unique_ptr<BackgroundConsolidator> consolidator_;
 };
 
 }  // namespace chronokv

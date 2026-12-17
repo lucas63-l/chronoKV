@@ -2253,19 +2253,315 @@ int run_as_of_scaling() {
     return 0;
 }
 
+class BenchComputeSummarizer final : public chronokv::Summarizer {
+public:
+    explicit BenchComputeSummarizer(std::shared_ptr<chronokv::Summarizer> inner,
+                                    int work_iters_per_step = 4000)
+        : inner_(std::move(inner)), work_iters_(work_iters_per_step) {}
+
+    rocksdb::Status summarize(std::span<const chronokv::FactResult> episodes,
+                              std::string& out_summary,
+                              const chronokv::YieldCallback& on_step_yield) override {
+        volatile std::uint64_t sink = 0;
+        for (int step = 0; step < 32; ++step) {
+            if (on_step_yield) {
+                on_step_yield();
+            }
+            std::uint64_t acc = static_cast<std::uint64_t>(step) + 1ULL;
+            for (int k = 0; k < work_iters_; ++k) {
+                acc = splitmix64(acc ^ static_cast<std::uint64_t>(k));
+            }
+            sink ^= acc;
+        }
+        (void)sink;
+        return inner_->summarize(episodes, out_summary, on_step_yield);
+    }
+
+private:
+    std::shared_ptr<chronokv::Summarizer> inner_;
+    int work_iters_{4000};
+};
+
+int run_phase3_lifecycle(const std::string& gguf_path) {
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const TempDirGuard root_guard{
+        std::filesystem::temp_directory_path() / ("chronokv_phase3_bench_" + std::to_string(pid))};
+    std::filesystem::create_directories(root_guard.path);
+
+    // Part 1: SimHash write-path deduplication
+    chronokv::SimHashStatsSnapshot simhash_st{};
+    {
+        const std::string dir = (root_guard.path / "simhash_db").string();
+        chronokv::Options opts;
+        opts.simhash.enabled = true;
+        opts.simhash.hamming_threshold = 4;
+        std::unique_ptr<chronokv::ChronoDB> db;
+        if (!check_status(chronokv::ChronoDB::open(dir, opts, db), "open simhash_db")) {
+            return 1;
+        }
+
+        constexpr std::size_t kTotalEpisodes = 1000;
+        for (std::size_t i = 0; i < kTotalEpisodes; ++i) {
+            const std::uint64_t entity = (i % 20) + 1;
+            const std::uint64_t base_idx = (i * 6) / 10;
+            std::string payload =
+                "user session observation alpha beta gamma delta epsilon zeta topic_" +
+                std::to_string(base_idx) + " marker_" + std::to_string(base_idx % 17);
+            if ((i % 5) == 1 || (i % 5) == 3) {
+                payload += "!";  // near-duplicate punctuation/case variant
+            }
+            if (!check_status(db->put_episode(1, entity, 1000 + i, payload, 0.8f),
+                              "put_episode simhash")) {
+                return 1;
+            }
+        }
+        simhash_st = db->simhash_stats();
+    }
+
+    // Part 2: Ebbinghaus compaction pruning
+    chronokv::CompactionStatsSnapshot compact_st{};
+    std::size_t survivors_e1 = 0;
+    std::size_t survivors_e2 = 0;
+    {
+        const std::string dir = (root_guard.path / "ebbinghaus_db").string();
+        std::atomic<std::uint64_t> sim_clock{1000};
+        chronokv::Options opts;
+        opts.simhash.enabled = false;
+        opts.ebbinghaus.decay_tau = 100.0;
+        opts.ebbinghaus.retention_threshold = 0.25f;
+        opts.ebbinghaus.drop_expired_valid_to = true;
+        opts.ebbinghaus.clock = [&sim_clock]() { return sim_clock.load(); };
+
+        std::unique_ptr<chronokv::ChronoDB> db;
+        if (!check_status(chronokv::ChronoDB::open(dir, opts, db), "open ebbinghaus_db")) {
+            return 1;
+        }
+
+        // Old low-salience (pruned by decay) + old high-salience (kept) + expired valid_to (pruned).
+        for (std::size_t i = 0; i < 40; ++i) {
+            if (!check_status(
+                    db->put_episode(1, 1, 100 + i, "old low salience episode " + std::to_string(i), 0.3f),
+                    "put old low") ||
+                !check_status(
+                    db->put_episode(1, 2, 100 + i, "old high salience episode " + std::to_string(i), 5.0f),
+                    "put old high") ||
+                !check_status(
+                    db->put_episode(1, 1, 200 + i, "expired episode " + std::to_string(i), 1.0f, 500),
+                    "put expired")) {
+                return 1;
+            }
+        }
+        // Fresh low-salience at ts=980 (kept at now=1000 because exp(-20/100)*0.4 > 0.25).
+        for (std::size_t i = 0; i < 20; ++i) {
+            if (!check_status(
+                    db->put_episode(1, 1, 980 + i, "fresh low episode " + std::to_string(i), 0.4f),
+                    "put fresh")) {
+                return 1;
+            }
+        }
+
+        if (!check_status(db->flush_episodic_log(), "flush episodic") ||
+            !check_status(db->compact_episodic_log(), "compact episodic")) {
+            return 1;
+        }
+        compact_st = db->compaction_stats();
+
+        std::vector<chronokv::FactResult> ep1;
+        std::vector<chronokv::FactResult> ep2;
+        if (!check_status(db->scan_episodes(1, 1, ep1), "scan e1") ||
+            !check_status(db->scan_episodes(1, 2, ep2), "scan e2")) {
+            return 1;
+        }
+        survivors_e1 = ep1.size();
+        survivors_e2 = ep2.size();
+    }
+
+    // Part 3: Priority-lane interactive latency isolation under background consolidation
+    std::vector<double> base_lat_us;
+    std::vector<double> load_lat_us;
+    chronokv::ConsolidatorStatsSnapshot cons_st{};
+    std::size_t peak_rss_bytes = 0;
+    {
+        const std::string dir = (root_guard.path / "priority_db").string();
+        chronokv::Options opts;
+        opts.block_cache_bytes = 16ULL * 1024ULL * 1024ULL;
+        opts.vector_memory_budget_bytes = 16ULL * 1024ULL * 1024ULL;
+        opts.simhash.enabled = false;
+        opts.consolidator.enabled = true;
+        opts.consolidator.min_batch_size = 8;
+        opts.consolidator.max_batch_size = 16;
+        opts.consolidator.poll_interval_ms = 5;
+        opts.consolidator.interactive_quiet_window_us = 250;
+
+        if (!gguf_path.empty()) {
+            opts.consolidator.llama.model_path = gguf_path;
+            opts.consolidator.llama.n_ctx = 512;
+            opts.consolidator.llama.max_tokens = 32;
+            opts.consolidator.llama.n_threads = 1;
+        } else {
+            opts.custom_summarizer = std::make_shared<BenchComputeSummarizer>(
+                std::make_shared<chronokv::ExtractiveSummarizer>(256));
+        }
+
+        std::unique_ptr<chronokv::ChronoDB> db;
+        if (!check_status(chronokv::ChronoDB::open(dir, opts, db), "open priority_db")) {
+            return 1;
+        }
+
+        constexpr std::size_t kSemanticFacts = 1000;
+        for (std::size_t i = 1; i <= kSemanticFacts; ++i) {
+            if (!check_status(
+                    db->put_fact(1,
+                                 i,
+                                 1000 + i,
+                                 "semantic preference profile record token_" + std::to_string(i % 25),
+                                 0.9f),
+                    "seed semantic")) {
+                return 1;
+            }
+        }
+        if (!check_status(db->flush_semantic_facts(), "flush sem") ||
+            !check_status(db->flush_bm25_postings(), "flush bm25")) {
+            return 1;
+        }
+
+        auto run_interactive_queries = [&](std::vector<double>& lats_out) -> bool {
+            constexpr std::size_t kQueries = 500;
+            lats_out.reserve(kQueries);
+            std::optional<chronokv::FactResult> fact;
+            std::vector<chronokv::SearchHit> hits;
+            for (std::size_t q = 0; q < kQueries; ++q) {
+                const std::uint64_t eid = (q % kSemanticFacts) + 1;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!check_status(db->as_of(1, eid, 2500, fact), "bench as_of")) {
+                    return false;
+                }
+                if ((q % 5) == 0) {
+                    chronokv::SearchQuery sq;
+                    sq.scope_id = 1;
+                    sq.query_text = "token_" + std::to_string(q % 25);
+                    sq.top_k = 5;
+                    if (!check_status(db->search(sq, hits), "bench search")) {
+                        return false;
+                    }
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                lats_out.push_back(
+                    std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+            return true;
+        };
+
+        if (!run_interactive_queries(base_lat_us)) {
+            return 1;
+        }
+
+        // Feed episodic bursts while running interactive queries concurrently.
+        std::atomic<bool> writer_done{false};
+        std::thread burst_writer([&]() {
+            for (std::uint64_t e = 10001; e <= 10030; ++e) {
+                for (std::uint64_t k = 0; k < 16; ++k) {
+                    (void)db->put_episode(1,
+                                          e,
+                                          3000 + k,
+                                          "episodic burst event_" + std::to_string(e) + "_" +
+                                              std::to_string(k),
+                                          0.7f);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            writer_done.store(true, std::memory_order_release);
+        });
+
+        while (!writer_done.load(std::memory_order_acquire)) {
+            std::vector<double> round_lats;
+            if (!run_interactive_queries(round_lats)) {
+                writer_done.store(true, std::memory_order_release);
+                burst_writer.join();
+                return 1;
+            }
+            load_lat_us.insert(load_lat_us.end(), round_lats.begin(), round_lats.end());
+        }
+        burst_writer.join();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (db->consolidator_stats().batches_consolidated < 10 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+
+        cons_st = db->consolidator_stats();
+        peak_rss_bytes = std::max(read_vm_hwm_bytes(), read_ru_maxrss_bytes());
+    }
+
+    std::sort(base_lat_us.begin(), base_lat_us.end());
+    std::sort(load_lat_us.begin(), load_lat_us.end());
+
+    const double base_p50 = percentile_sorted(base_lat_us, 0.50);
+    const double base_p95 = percentile_sorted(base_lat_us, 0.95);
+    const double base_p99 = percentile_sorted(base_lat_us, 0.99);
+    const double load_p50 = percentile_sorted(load_lat_us, 0.50);
+    const double load_p95 = percentile_sorted(load_lat_us, 0.95);
+    const double load_p99 = percentile_sorted(load_lat_us, 0.99);
+
+    const std::uint64_t total_writes = simhash_st.accepted + simhash_st.deduplicated;
+    const double dedup_pct = total_writes > 0
+                                 ? 100.0 * static_cast<double>(simhash_st.deduplicated) /
+                                       static_cast<double>(total_writes)
+                                 : 0.0;
+    const double peak_rss_mib = static_cast<double>(peak_rss_bytes) / (1024.0 * 1024.0);
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "### Phase 3 Lifecycle Demo Benchmark\n\n"
+              << "- **SimHash Write Dedup**: accepted=" << simhash_st.accepted
+              << ", deduplicated=" << simhash_st.deduplicated
+              << " (" << dedup_pct << "% write reduction)\n"
+              << "- **Ebbinghaus Compaction Pruning**: inspected=" << compact_st.inspected
+              << ", pruned_decay=" << compact_st.pruned_decay
+              << ", pruned_expired=" << compact_st.pruned_expired
+              << ", kept=" << compact_st.kept
+              << " (entity1 survivors=" << survivors_e1
+              << ", entity2 survivors=" << survivors_e2 << ")\n"
+              << "- **Background Consolidation**: batches=" << cons_st.batches_consolidated
+              << ", episodes=" << cons_st.episodes_consolidated
+              << ", errors=" << cons_st.consolidation_errors
+              << ", priority_yields=" << cons_st.yield_count << "\n"
+              << "- **Peak RSS**: " << peak_rss_mib << " MiB\n\n"
+              << "| Interactive Read Workload | p50 (µs) | p95 (µs) | p99 (µs) |\n"
+              << "| --- | ---: | ---: | ---: |\n"
+              << "| Baseline (idle background) | " << base_p50 << " | " << base_p95 << " | "
+              << base_p99 << " |\n"
+              << "| Under Background Consolidation | " << load_p50 << " | " << load_p95 << " | "
+              << load_p99 << " |\n";
+
+    std::cout << "\nRESULT simhash_accepted=" << simhash_st.accepted << "\n"
+              << "RESULT simhash_deduplicated=" << simhash_st.deduplicated << "\n"
+              << "RESULT compaction_pruned_decay=" << compact_st.pruned_decay << "\n"
+              << "RESULT compaction_pruned_expired=" << compact_st.pruned_expired << "\n"
+              << "RESULT compaction_kept=" << compact_st.kept << "\n"
+              << "RESULT batches_consolidated=" << cons_st.batches_consolidated << "\n"
+              << "RESULT episodes_consolidated=" << cons_st.episodes_consolidated << "\n"
+              << "RESULT yield_count=" << cons_st.yield_count << "\n"
+              << "RESULT base_p99_us=" << base_p99 << "\n"
+              << "RESULT load_p99_us=" << load_p99 << "\n"
+              << "RESULT peak_rss_mib=" << peak_rss_mib << "\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string bench_name;
     VectorBenchArgs vec_args;
     std::size_t hybrid_scale = 0;
+    std::string gguf_path;
 
     auto print_usage = [&]() {
         std::cerr << "Usage: " << argv[0]
-                  << " --bench <merge-vs-rmw|vector-int8-vs-fp32|hybrid-scaling|as-of-scaling>"
+                  << " --bench <merge-vs-rmw|vector-int8-vs-fp32|hybrid-scaling|as-of-scaling|phase3-lifecycle>"
                   << " [--scale <N>]"
                   << " [--mode <all|prep|chronokv|fp32-baseline>]"
-                  << " [--embeddings <path>] [--work-dir <path>]\n";
+                  << " [--embeddings <path>] [--work-dir <path>] [--gguf <path>]\n";
     };
 
     for (int i = 1; i < argc; ++i) {
@@ -2298,6 +2594,8 @@ int main(int argc, char** argv) {
             vec_args.corpus_label = tmp;
         } else if (next_val("--model", tmp)) {
             vec_args.model_label = tmp;
+        } else if (next_val("--gguf", tmp)) {
+            gguf_path = tmp;
         } else {
             print_usage();
             return 1;
@@ -2309,6 +2607,9 @@ int main(int argc, char** argv) {
     }
     if (bench_name == "as-of-scaling") {
         return run_as_of_scaling();
+    }
+    if (bench_name == "phase3-lifecycle") {
+        return run_phase3_lifecycle(gguf_path);
     }
     if (bench_name == "hybrid-scaling") {
         if (hybrid_scale > 0) {
